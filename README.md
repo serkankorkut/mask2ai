@@ -15,7 +15,7 @@ Two integrations share one detection core:
 
 | Environment | Integration | Verified by |
 | --- | --- | --- |
-| Claude Code CLI | plugin, six hooks, PDF to text, image redaction on macOS | `node test.js`, `node demo/prove.js` |
+| Claude Code CLI | plugin, six hooks, PDF to text, image redaction (macOS natively, Linux with poppler, tesseract and ImageMagick) | `node test.js`, `node demo/prove.js` |
 | claude.ai in Chrome | extension on the [Chrome Web Store](https://chromewebstore.google.com/detail/lohmecihoickmpmnkocgdchahlhjiejb), chat text and Office or text uploads | `node demo/verify-web.js` |
 | ChatGPT web (chatgpt.com) in Chrome | extension, chat text | `node demo/verify-web.js` |
 
@@ -68,11 +68,11 @@ Detection is pattern based and works in English and Turkish. Structured identifi
 | --- | --- | --- |
 | Text: .txt, .md, .csv, .json, .xml, .html, .yaml, .log, source code | masked in tool output | masked when uploaded |
 | Office: .docx, .xlsx, .pptx | Claude reads these through scripts, whose text output is masked | masked in place when uploaded: the XML text inside the zip is rewritten, formatting and images untouched |
-| PDF | the Read is redirected to a masked text extraction (PDFKit); the raw PDF is never read by the model. A PDF with no extractable text is withheld | uploaded uninspected, a toast says so |
-| Image: .png, .jpg, .gif, .webp | the Read is redirected to a copy where the words that match, found by Apple Vision OCR, are blacked out in the pixels | uploaded uninspected, a toast says so |
+| PDF | the Read is redirected to a masked text extraction (PDFKit on macOS, pdftotext elsewhere), honouring the `pages` argument; the raw PDF is never read by the model. A PDF with no extractable text, or one that cannot be converted, is withheld | uploaded uninspected, a toast says so |
+| Image: .png, .jpg, .gif, .webp | the Read is redirected to a copy where the words that match, found by OCR (Apple Vision on macOS, tesseract elsewhere), are blacked out in the pixels. An image that cannot be inspected is withheld | uploaded uninspected, a toast says so |
 | Image pasted into the prompt | the prompt is blocked when OCR finds personal data in it; a redacted copy is written next to the original and named in the message, attach that instead | not inspected |
 
-PDF and image handling in Claude Code needs macOS with the Swift toolchain (`xcode-select --install`); the helper in `hooks/vision.swift` is compiled once into the plugin data directory on first use. On other systems PDFs and images pass through with a warning.
+PDF and image handling in Claude Code uses macOS frameworks when the Swift toolchain is present (`xcode-select --install`); the helper in `hooks/vision.swift` is compiled into the plugin data directory at session start. Elsewhere, or on a Mac without the toolchain, PDFs use `pdftotext` from poppler and images use `tesseract` with ImageMagick, when they are on `PATH`. When no converter is available the Read is blocked with a message naming what to install; the raw file never reaches the model. The session start line reports which converters are active.
 
 ## How it works
 
@@ -210,7 +210,7 @@ If you prefer your own instrument, point `ANTHROPIC_BASE_URL` at a logging proxy
 
 - `UserPromptSubmit` receives `prompt`. On a hit it returns `decision: "block"` with the masked text in `reason` and, on macOS, copies it with `pbcopy`.
 - `PostToolUse` receives `tool_response` in whatever shape the tool uses. Every string in it is masked and the same structure is returned as `hookSpecificOutput.updatedToolOutput`.
-- `PreToolUse` receives `tool_input`. Placeholders are swapped back to real values and returned as `hookSpecificOutput.updatedInput`. For a `Read` of a PDF or an image the file is converted first, to a masked text file or a redacted image under the plugin data directory, and the Read is redirected to that file. Rewriting the output afterwards is not enough: Claude Code attaches the original PDF as a document block next to the tool result, which the proof caught.
+- `PreToolUse` receives `tool_input`. Placeholders are swapped back to real values and returned as `hookSpecificOutput.updatedInput`. For a `Read` of a PDF or an image the file is converted first, to a masked text file (the requested `pages` only) or a redacted image under the plugin data directory, and the Read is redirected to that file. If the file cannot be converted the Read is denied with the reason, so an uninspected file is never sent. Rewriting the output afterwards is not enough: Claude Code attaches the original PDF as a document block next to the tool result, which the proof caught.
 - `MessageDisplay` receives each streamed `delta` of the assistant's text and returns it with placeholders restored in `displayContent`. Only the screen changes.
 - `SessionStart` returns a status line for the user and one line of context telling the model that `__PII_*__` tokens are opaque literals to copy verbatim.
 - `SessionEnd` removes the session's converted file copies and prunes placeholder maps older than 30 days. The map itself is kept, because the desktop app ends and resumes sessions freely and a placeholder from before a resume must still restore.

@@ -25,10 +25,9 @@ const server = http.createServer((req, res) => {
     if (!req.url.startsWith('/v1/messages') || req.url.includes('count_tokens')) return res.writeHead(200, { 'content-type': 'application/json' }).end('{"input_tokens":1}');
     const msg = JSON.parse(body);
     requests.push(msg);
-    const last = msg.messages[msg.messages.length - 1];
-    const sawTool = Array.isArray(last.content) && last.content.some(c => c.type === 'tool_result');
+    const lastUser = [...msg.messages].reverse().find(m => m.role === 'user') || msg.messages[msg.messages.length - 1];
+    const sawTool = Array.isArray(lastUser.content) && lastUser.content.some(c => c.type === 'tool_result');
     res.writeHead(200, { 'content-type': 'text/event-stream' });
-    const lastUser = [...msg.messages].reverse().find(m => m.role === 'user') || last;
     const userText = typeof lastUser.content === 'string' ? lastUser.content : lastUser.content.map(c => c.text || '').join(' ');
     const which = /customer\.pdf/.test(userText) ? 'pdf' : /customer\.png/.test(userText) ? 'png' : 'csv';
     res.end(sawTool
@@ -86,8 +85,13 @@ server.listen(0, '127.0.0.1', async () => {
   if (leaked.length || !placeholders.size) process.exit(1);
 
   const vision = path.join(require('os').tmpdir(), 'mask2ai-proof-vision');
-  if (process.platform === 'darwin') {
-    require('child_process').execFileSync('swiftc', ['-O', '-o', vision, path.join(__dirname, '..', 'hooks', 'vision.swift')]);
+  const onPath = name => (process.env.PATH || '').split(path.delimiter).some(d => d && require('fs').existsSync(path.join(d, name)));
+  const darwin = process.platform === 'darwin';
+  if (darwin) require('child_process').execFileSync('swiftc', ['-O', '-o', vision, path.join(__dirname, '..', 'hooks', 'vision.swift')]);
+  const ocr = file => darwin
+    ? JSON.parse(require('child_process').execFileSync(vision, ['ocr', file], { encoding: 'utf8' })).map(l => l.text).join(' | ')
+    : require('child_process').execFileSync('tesseract', [file, '-'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).replace(/\s+/g, ' ').trim();
+  if (darwin || (onPath('pdftotext') && onPath('tesseract') && (onPath('magick') || onPath('convert')))) {
     console.log('\n3. a PDF containing personal data');
     const c = await requestsOf(() => claude(env, 'Read demo/customer.pdf'));
     if (c.code !== 0) fail(`claude exited ${c.code}\n${c.out}`);
@@ -107,12 +111,12 @@ server.listen(0, '127.0.0.1', async () => {
     const original = require('fs').readFileSync(targets.png);
     const tmp = path.join(require('os').tmpdir(), 'mask2ai-proof.png');
     require('fs').writeFileSync(tmp, sent);
-    const ocr = JSON.parse(require('child_process').execFileSync(vision, ['ocr', tmp], { encoding: 'utf8' })).map(l => l.text).join(' | ');
+    const text = ocr(tmp);
     require('fs').rmSync(tmp, { force: true });
-    const imgLeaked = secrets.filter(s => ocr.includes(s));
-    console.log(`   image differs from the original: ${!sent.equals(original)}, OCR of what was sent: "${ocr}"\n   personal data readable in it: ${imgLeaked.length ? 'LEAKED ' + imgLeaked.join(', ') : 'none'}`);
+    const imgLeaked = secrets.filter(s => text.includes(s));
+    console.log(`   image differs from the original: ${!sent.equals(original)}, OCR of what was sent: "${text}"\n   personal data readable in it: ${imgLeaked.length ? 'LEAKED ' + imgLeaked.join(', ') : 'none'}`);
     if (sent.equals(original) || imgLeaked.length) process.exit(1);
-  } else console.log('\n3-4. PDF and image phases skipped, they need macOS');
+  } else console.log('\n3-4. PDF and image phases skipped, they need macOS, or pdftotext, tesseract and ImageMagick on PATH');
   server.close();
   console.log('\nPROOF OK: nothing personal reached the API, only placeholders.');
 });

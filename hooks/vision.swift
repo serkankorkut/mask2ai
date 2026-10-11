@@ -26,7 +26,9 @@ if mode == "ocr" {
   let request = VNRecognizeTextRequest()
   request.recognitionLevel = .accurate
   request.usesLanguageCorrection = false
-  request.recognitionLanguages = ["en-US", "tr-TR"]
+  let supported = (try? request.supportedRecognitionLanguages()) ?? []
+  let wanted = ["en-US", "tr-TR"].filter { supported.contains($0) }
+  request.recognitionLanguages = wanted.isEmpty ? ["en-US"] : wanted
   try? VNImageRequestHandler(cgImage: cg, options: [:]).perform([request])
   var lines: [[String: Any]] = []
   for obs in request.results ?? [] {

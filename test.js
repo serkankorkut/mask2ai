@@ -180,11 +180,54 @@ const afterEnd = run({ hook_event_name: 'PreToolUse', tool_name: 'Bash', tool_in
 assert.strictEqual(afterEnd.hookSpecificOutput.updatedInput.command, 'echo veli@example.com');
 assert.strictEqual(afterEnd.hookSpecificOutput.permissionDecision, undefined);
 assert.strictEqual(run({ hook_event_name: 'PreToolUse', tool_name: 'Bash', permission_mode: 'bypassPermissions', tool_input: { command: `echo ${ph}` } }).hookSpecificOutput.permissionDecision, 'allow');
-if (process.platform === "darwin" && require("child_process").spawnSync("which", ["swiftc"]).status === 0) {
+const pdfFile = path.join(__dirname, 'demo', 'customer.pdf');
+const pngFile = path.join(__dirname, 'demo', 'customer.png');
+const pdfDenied = run({ hook_event_name: 'PreToolUse', tool_name: 'Read', cwd: __dirname, tool_input: { file_path: pdfFile } });
+assert.strictEqual(pdfDenied.hookSpecificOutput.permissionDecision, 'deny');
+assert(pdfDenied.hookSpecificOutput.permissionDecisionReason.includes('pdftotext') && !pdfDenied.hookSpecificOutput.updatedInput, JSON.stringify(pdfDenied));
+const pngDenied = run({ hook_event_name: 'PreToolUse', tool_name: 'Read', cwd: __dirname, tool_input: { file_path: pngFile } });
+assert.strictEqual(pngDenied.hookSpecificOutput.permissionDecision, 'deny');
+assert(pngDenied.hookSpecificOutput.permissionDecisionReason.includes('tesseract'), JSON.stringify(pngDenied));
+assert(run({ hook_event_name: 'SessionStart', source: 'startup' }).systemMessage.includes('PDF reads: blocked'));
+
+const onPath = name => (process.env.PATH || '').split(path.delimiter).some(d => d && fs.existsSync(path.join(d, name)));
+const native = process.platform === 'darwin' && spawnSync('xcode-select', ['-p'], { stdio: 'ignore' }).status === 0;
+const engines = { pdf: native || onPath('pdftotext'), image: native || (onPath('tesseract') && (onPath('magick') || onPath('convert'))) };
+const runReal = input => { const r = spawnSync(process.execPath, [path.join(__dirname, 'hooks/mask.js')], { input: JSON.stringify({ session_id: 's2', cwd: __dirname, ...input }), env: { ...process.env, CLAUDE_PLUGIN_DATA: data }, encoding: 'utf8', timeout: 180000 }); assert.strictEqual(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
+const secrets = ['Jane', 'Doe', 'jane.doe', '555 5555', '111-11-1111'];
+if (engines.pdf) {
+  const pdf = runReal({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: pdfFile } });
+  const out = pdf.hookSpecificOutput.updatedInput.file_path;
+  assert(out.startsWith(path.join(data, 'reads', 's2')) && out.endsWith('.txt'), out);
+  assert.strictEqual(pdf.hookSpecificOutput.permissionDecision, 'allow');
+  const text = fs.readFileSync(out, 'utf8');
+  for (const s of secrets) assert(!text.includes(s), s + ' leaked: ' + text);
+  assert(/__PII_EMAIL_[0-9a-f]{6}__/.test(text) && /__PII_SSN_/.test(text) && text.includes('Customer record'), text);
+  assert(/masked 4 values/.test(pdf.systemMessage), pdf.systemMessage);
+  const page = runReal({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: pdfFile, pages: '1' } });
+  assert.strictEqual(fs.readFileSync(page.hookSpecificOutput.updatedInput.file_path, 'utf8'), text);
+  assert(!('pages' in page.hookSpecificOutput.updatedInput));
+  assert.strictEqual(runReal({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: pdfFile, pages: '2-3' } }).hookSpecificOutput.permissionDecision, 'deny');
+  assert.strictEqual(runReal({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: out } }), null);
+  console.log('pdf ok');
+}
+if (engines.image) {
+  const img = runReal({ hook_event_name: 'PreToolUse', tool_name: 'Read', tool_input: { file_path: pngFile } });
+  const out = img.hookSpecificOutput.updatedInput.file_path;
+  assert(out.endsWith('.png') && !fs.readFileSync(out).equals(fs.readFileSync(pngFile)), out);
+  assert(/redacted 4 values/.test(img.systemMessage), img.systemMessage);
+  if (onPath('tesseract')) {
+    const ocr = spawnSync('tesseract', [out, '-'], { encoding: 'utf8' }).stdout.replace(/\s+/g, ' ');
+    for (const s of secrets) assert(!ocr.includes(s), s + ' readable after redaction: ' + ocr);
+    assert(ocr.includes('Customer record'), ocr);
+  }
+  console.log('image ok');
+}
+if (engines.image) {
   const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "mask2ai-scratch-"));
   fs.mkdirSync(path.join(scratch, "images"));
-  fs.copyFileSync(path.join(__dirname, "demo", "customer.png"), path.join(scratch, "images", "1.png"));
-  const runImg = input => { const r = spawnSync(process.execPath, [path.join(__dirname, "hooks/mask.js")], { input: JSON.stringify({ session_id: "s2", scratchpad_dir: scratch, ...input }), env: { ...process.env, CLAUDE_PLUGIN_DATA: process.env.CLAUDE_PLUGIN_DATA || data, PATH: process.env.PATH }, encoding: "utf8", timeout: 120000 }); assert.strictEqual(r.status, 0, r.stderr); return r.stdout ? JSON.parse(r.stdout) : null; };
+  fs.copyFileSync(pngFile, path.join(scratch, "images", "1.png"));
+  const runImg = input => runReal({ scratchpad_dir: scratch, ...input });
   const img = runImg({ hook_event_name: "UserPromptSubmit", prompt: "what is in this image" });
   assert.strictEqual(img.decision, "block");
   assert(img.reason.includes("1.png: 4 values") && img.reason.includes("1-redacted.png"), img.reason);
