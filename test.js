@@ -4,7 +4,7 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { mask, unmask, luhn, tckn, iban, configure, TYPES } = require('./core/pii.js');
-const { isChatRequest, rewrite } = require('./extension/rewrite.js');
+const { isChatRequest, isRpcRequest, rewrite, rewriteRpc, parseProto } = require('./extension/rewrite.js');
 const zip = require('./core/zip.js');
 const office = require('./core/office.js');
 const files = require('./extension/files.js');
@@ -86,6 +86,58 @@ assert.strictEqual(claudeBody.parent_message_uuid, "550e8400-e29b-41d4-a716-4466
 const fg = {};
 const gptBody = JSON.parse(rewrite(JSON.stringify({ action: "next", messages: [{ content: { content_type: "text", parts: ["call +90 532 123 45 67"] } }], model: "auto" }), mask, fg));
 assert(/^call __PII_PHONE_[0-9a-f]{6}__$/.test(gptBody.messages[0].content.parts[0]) && gptBody.model === "auto");
+
+(async () => {
+  const RPC = "https://claude.ai/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/";
+  assert(isRpcRequest(RPC + "PerformAction") && isRpcRequest("/claudeai-rpc/anthropic.bard.api.v1alpha.ConversationService/StreamTimeline"));
+  assert(!isRpcRequest("https://claude.ai/api/organizations/o1/chat_conversations/c1/completion") && !isRpcRequest("https://chatgpt.com/backend-api/f/conversation"));
+  const rpc = JSON.parse(fs.readFileSync(path.join(__dirname, "demo", "claude-rpc.json"), "utf8"));
+  const fixture = name => new Uint8Array(Buffer.from(rpc[{ text: "performActionText", phone: "performActionPhone", file: "performActionFile", timeline: "streamTimeline" }[name]], "base64"));
+  const tagOf = head => { let v = 0; for (let i = head.length - 1; i >= 0; i--) v = v * 128 + (head[i] & 0x7f); return Math.floor(v / 8); };
+  const field = (bytes, ...path) => path.reduce((b, n) => { const fields = parseProto(b); assert(fields, "unparseable at field " + n); const f = fields.find(x => x.head && tagOf(x.head) === n); assert(f, "missing field " + n); return f.data; }, bytes);
+  const str = b => new TextDecoder().decode(b);
+  const proto = "application/proto";
+  for (const [name, at, before, after] of [
+    ["text", [2, 3], "Reply OK to jane.doe@example.com please.", /^Reply OK to __PII_EMAIL_ae44b4__ please\.$/],
+    ["phone", [2, 3], "Also call her on +1 555 555 5555, she is Jane Doe.", /^Also call her on __PII_PHONE_ddab37__, she is Jane Doe\.$/],
+    ["file", [2, 15, 4], "Customer: Jane Doe\nEmail: jane.doe@example.com\n", /^Customer: __PII_NAME_[0-9a-f]{6}__\nEmail: __PII_EMAIL_ae44b4__\n$/]
+  ]) {
+    const raw = fixture(name);
+    assert.strictEqual(str(field(raw, ...at)), before);
+    const fr = {};
+    const out = await rewriteRpc(raw, proto, mask, fr);
+    assert(!/jane\.doe|555 555/.test(Buffer.from(out).toString("latin1")), name);
+    assert(after.test(str(field(out, ...at))), str(field(out, ...at)));
+    assert.strictEqual(unmask(str(field(out, ...at)), fr), before);
+    assert.strictEqual(str(field(out, 1, 2)), str(field(raw, 1, 2)));
+    assert.strictEqual(str(field(out, 2, 1)), str(field(raw, 2, 1)));
+    assert.deepStrictEqual([...field(out, 1, 15)], [...field(raw, 1, 15)]);
+    assert.strictEqual(str(field(out, 2, 12)), "Europe/Istanbul");
+  }
+  assert.strictEqual(str(field(await rewriteRpc(fixture("file"), proto, mask, {}), 2, 15, 1)), "customer.txt");
+  const timeline = fixture("timeline");
+  assert.strictEqual(await rewriteRpc(timeline, "application/connect+proto", mask, {}), timeline);
+  const empty = new Uint8Array(0);
+  assert.strictEqual(await rewriteRpc(empty, proto, mask, {}), empty);
+  const text = fixture("text");
+  const frame = (flags, b) => new Uint8Array([flags, b.length >>> 24, (b.length >> 16) & 255, (b.length >> 8) & 255, b.length & 255, ...b]);
+  const streamed = await rewriteRpc(frame(0, text), "application/connect+proto", mask, {});
+  assert.strictEqual(streamed.length - 5, (streamed[1] << 24) + (streamed[2] << 16) + (streamed[3] << 8) + streamed[4]);
+  assert(/__PII_EMAIL_ae44b4__/.test(str(field(streamed.subarray(5), 2, 3))));
+  const zlib = require("zlib");
+  const gzFrame = await rewriteRpc(frame(1, zlib.gzipSync(text)), "application/connect+proto", mask, {});
+  assert.strictEqual(gzFrame[0], 1);
+  assert(/__PII_EMAIL_ae44b4__/.test(str(field(new Uint8Array(zlib.gunzipSync(gzFrame.subarray(5))), 2, 3))));
+  const gzUnary = await rewriteRpc(new Uint8Array(zlib.gzipSync(text)), proto, mask, {});
+  assert(/__PII_EMAIL_ae44b4__/.test(str(field(new Uint8Array(zlib.gunzipSync(gzUnary)), 2, 3))));
+  const json = JSON.parse(str(await rewriteRpc(new TextEncoder().encode(JSON.stringify({ conversationUuid: "994baace-53a1-4850-a755-2cc97d4f084b", message: { text: "mail jane.doe@example.com" } })), "application/json", mask, {})));
+  assert.strictEqual(json.message.text, "mail __PII_EMAIL_ae44b4__");
+  assert.strictEqual(json.conversationUuid, "994baace-53a1-4850-a755-2cc97d4f084b");
+  for (const [bytes, type] of [[new TextEncoder().encode("Reply OK to jane.doe@example.com"), proto], [text.subarray(0, text.length - 3), proto], [text, "text/plain"], [text, null], [frame(0, text).subarray(0, 40), "application/connect+proto"], [frame(4, text), "application/connect+proto"]]) {
+    await assert.rejects(rewriteRpc(bytes, type, mask, {}));
+  }
+  console.log("claude rpc ok");
+})().catch(e => { console.error(e); process.exit(1); });
 
 (async () => {
   const te = new TextEncoder();

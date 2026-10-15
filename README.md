@@ -131,7 +131,7 @@ After changing the extension files, click the Reload icon on the mask2ai card in
 Write a short note to jane.doe@example.com confirming her phone +1 555 555 5555 and SSN 111-11-1111.
 ```
 
-Expected: a toast "mask2ai: masked 3 values before sending" appears bottom right, your message bubble shows the values you typed, and the reply is written around placeholders the assistant received, shown to you with the real values. To see what actually left the browser, open DevTools, Network, select the `completion` or `conversation` request and look at its payload.
+Expected: a toast "mask2ai: masked 3 values before sending" appears bottom right, your message bubble shows the values you typed, and the reply is written around placeholders the assistant received, shown to you with the real values. To see what actually left the browser, open DevTools, Network, select the `PerformAction` (claude.ai) or `conversation` (ChatGPT) request and look at its payload.
 
 ## What you will see
 
@@ -185,7 +185,7 @@ Proof that nothing personal reaches the API from Claude Code. The script starts 
 node demo/prove.js
 ```
 
-Verification of the extension on the real sites. Headless Chrome loads the extension on claude.ai and chatgpt.com, sends a chat request from the page, including a gzip-compressed body as claude.ai uses, and checks that the captured body contains placeholders only and that the page restores them.
+Verification of the extension on the real sites. Headless Chrome loads the extension on claude.ai and chatgpt.com, sends a chat request from the page, including a gzip-compressed JSON body and a binary protobuf `PerformAction` body as claude.ai uses, and checks that the captured body contains placeholders only, that a claude.ai request it cannot parse is blocked, and that the page restores them.
 
 ```
 node demo/verify-web.js
@@ -200,7 +200,7 @@ If you prefer your own instrument, point `ANTHROPIC_BASE_URL` at a logging proxy
 - In the browser, PDF and image uploads are not inspected; a toast says so. Office and text uploads are masked. Upload masking is verified on claude.ai; ChatGPT web uploads use a two-step flow that has not been verified.
 - Image redaction relies on OCR. Text the OCR cannot read, handwriting, or personal data that is not text, such as a face, is not redacted.
 - Claude Code hooks cannot rewrite a prompt, only block it, so a prompt containing personal data has to be resent in masked form.
-- The Chrome extension rewrites requests made through the page's `fetch`. It has been verified against the current claude.ai and chatgpt.com request formats, JSON and form-encoded, plain and gzip-compressed. A change in either site's client may require an update.
+- The Chrome extension rewrites requests made through the page's `fetch`. It has been verified against the current claude.ai and chatgpt.com request formats: claude.ai Connect-RPC protobuf bodies, JSON and form-encoded, plain and gzip-compressed. A claude.ai RPC request it cannot parse is blocked instead of sent. A change in either site's client may require an update.
 
 ## Technical details
 
@@ -221,7 +221,7 @@ If you prefer your own instrument, point `ANTHROPIC_BASE_URL` at a logging proxy
 
 **The map is a local append-only file.** Placeholder to value pairs are appended as JSON lines to `$CLAUDE_PLUGIN_DATA/<session_id>.jsonl`, created with mode `0600`. Small appends are atomic on POSIX, so parallel tool calls never lose an entry. Maps are kept for 30 days so resumed sessions can still restore, then pruned.
 
-**The extension** (`manifest.json`, `extension/`) injects `core/pii.js`, `extension/rewrite.js` and `extension/content.js` into claude.ai and chatgpt.com at `document_start` in the page's main world. `content.js` wraps `window.fetch`. For requests to the chat endpoints it decodes the body, whether a JSON string, a form body, a byte array or a gzip-compressed byte array, masks the text fields (`prompt`, `parts`, `extracted_content`, `text`, `content`), re-encodes it in the original form and forwards it. A `MutationObserver` restores placeholders in rendered text, skipping editable fields.
+**The extension** (`manifest.json`, `extension/`) injects `core/pii.js`, `extension/rewrite.js` and `extension/content.js` into claude.ai and chatgpt.com at `document_start` in the page's main world. `content.js` wraps `window.fetch`. For requests to the chat endpoints it decodes the body, whether a JSON string, a form body, a byte array or a gzip-compressed byte array, masks the text fields (`prompt`, `parts`, `extracted_content`, `text`, `content`), re-encodes it in the original form and forwards it. claude.ai sends chats through Connect-RPC (`/claudeai-rpc/.../PerformAction`) with binary protobuf bodies; `rewriteRpc` walks the protobuf wire format without a schema, masks every string field (prompt, attached file text), re-encodes nested length prefixes and Connect envelopes, and rejects the request when the body does not parse. A `MutationObserver` restores placeholders in rendered text, including the bare `PII_..._xxxxxx` form left when markdown turns `__…__` into bold, skipping editable fields; text areas filled by the assistant, such as email drafts, are restored when not focused.
 
 **What still leaves the machine.** Placeholders, everything the patterns do not recognise, file paths, and your prompt once you resend it in masked form.
 
