@@ -37,6 +37,11 @@ assert(m2.includes("will call.") && m2.includes("signed, cc"), m2);
 assert.strictEqual(unmask(m2, f2), pii[0]);
 assert.strictEqual(mask(pii[1], {}), pii[1]);
 
+for (const s of ["0 532 123 45 67", "0 (532) 123 45 67", "(0532) 123 45 67", "(532) 123 45 67", "0(532)1234567", "0-532-123-45-67"]) assert(/^Tel: __PII_PHONE_[0-9a-f]{6}__\.$/.test(mask(`Tel: ${s}.`, {})), s + " leaked");
+for (const s of ["ADI SOYADI: Ayşe Yılmaz", "İSİM: Ayşe Yılmaz", "İsim: Ayşe Yılmaz", "MÜŞTERİ: AYŞE YILMAZ", "DOĞUM TARİHİ: 01.02.1990", "T.C. KİMLİK NO: A1234567", "EHLİYET NO: 123456", "SÜRÜCÜ BELGESİ: 123456", "EV ADRESİ: Gül Sok. 5 Kadıköy"]) assert(/: __PII_[A-Z]+_[0-9a-f]{6}__$/.test(mask(s, {})), s + " leaked");
+for (const s of ["0 100 200 30 40", "f(532) 12", "isimlik: Ayşe Yılmaz", "rows 0 532 123", "0.3826834323", "x=2.0 3600000000", "0 250 500 1000 2000"]) assert.strictEqual(mask(s, {}), s);
+assert(/^tcp 0 0 __PII_IP_[0-9a-f]{6}__:443$/.test(mask("tcp 0 0 212.156.10.20:443", {})));
+
 const csv = "id,first_name,last_name,email,address\n1,Ayşe,Yılmaz,ayse.yilmaz@mail.com,\"Bağdat Cad. No:5 D:2 Kadıköy/İstanbul\"\nMeet at 221B Baker Street, London NW1 6XE.";
 const f3 = {};
 const m3 = mask(csv, f3);
